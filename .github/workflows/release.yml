@@ -1,5 +1,8 @@
 name: Release
 
+permissions:
+  contents: write
+
 on:
   push:
     tags:
@@ -26,7 +29,7 @@ jobs:
 
       - name: Build (linux/amd64)
         run: |
-          GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o dist/glog-${{ github.ref_name }} ./ 
+          GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o dist/glog-${{ github.ref_name }}-linux-amd64 ./
 
       - name: Create Release
         id: create_release
