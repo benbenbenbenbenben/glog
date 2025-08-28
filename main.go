@@ -188,6 +188,10 @@ loop:
 				}
 				break loop
 			}
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
 			events = append(events, cloudwatchlogstypes.InputLogEvent{
 				Message:   aws.String(line),
 				Timestamp: aws.Int64(time.Now().UnixNano() / int64(time.Millisecond)),
