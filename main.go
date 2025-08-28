@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -11,10 +12,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/cloudwatchlogs"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
+	cloudwatchlogstypes "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
 )
 
 func main() {
@@ -33,27 +34,43 @@ func main() {
 		*logStream = fmt.Sprintf("glog-%s-%d-%s", hostname, os.Getpid(), time.Now().Format("20060102150405"))
 	}
 
-	sess := session.Must(session.NewSessionWithOptions(session.Options{
-		SharedConfigState: session.SharedConfigEnable,
-	}))
+	cfg, err := config.LoadDefaultConfig(context.TODO())
+	if err != nil {
+		fmt.Printf("Error loading AWS config: %v\n", err)
+		os.Exit(1)
+	}
 
-	cl := cloudwatchlogs.New(sess)
+	cl := cloudwatchlogs.NewFromConfig(cfg)
 
 	// Check if log stream exists, create if not
 	var sequenceToken *string
+
+	// Ensure the log group exists; create if necessary
+	_, err = cl.CreateLogGroup(context.Background(), &cloudwatchlogs.CreateLogGroupInput{
+		LogGroupName: aws.String(*logGroup),
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "ResourceAlreadyExistsException") {
+			// log group already exists, ignore
+		} else {
+			fmt.Printf("Error creating log group: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	descInput := &cloudwatchlogs.DescribeLogStreamsInput{
 		LogGroupName:        aws.String(*logGroup),
 		LogStreamNamePrefix: aws.String(*logStream),
 		Descending:          aws.Bool(true),
-		Limit:               aws.Int64(1),
+		Limit:               aws.Int32(1),
 	}
-	descResp, err := cl.DescribeLogStreams(descInput)
+	descResp, err := cl.DescribeLogStreams(context.Background(), descInput)
 	if err != nil {
 		fmt.Printf("Error describing log streams: %v\n", err)
 		os.Exit(1)
 	}
 	if len(descResp.LogStreams) == 0 || *descResp.LogStreams[0].LogStreamName != *logStream {
-		_, err = cl.CreateLogStream(&cloudwatchlogs.CreateLogStreamInput{
+		_, err = cl.CreateLogStream(context.Background(), &cloudwatchlogs.CreateLogStreamInput{
 			LogGroupName:  aws.String(*logGroup),
 			LogStreamName: aws.String(*logStream),
 		})
@@ -116,7 +133,7 @@ func main() {
 	}()
 
 	// Buffer and send to CloudWatch
-	var events []*cloudwatchlogs.InputLogEvent
+	var events []cloudwatchlogstypes.InputLogEvent
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
@@ -137,29 +154,27 @@ func main() {
 			SequenceToken: sequenceToken,
 		}
 
+		var lastErr error
 		for retries := 0; retries < 3; retries++ {
-			resp, err := cl.PutLogEvents(input)
+			resp, err := cl.PutLogEvents(context.Background(), input)
 			if err == nil {
 				sequenceToken = resp.NextSequenceToken
 				return nil
 			}
+			lastErr = err
 
-			if aerr, ok := err.(awserr.Error); ok {
-				code := aerr.Code()
-				if code == cloudwatchlogs.ErrCodeInvalidSequenceTokenException ||
-					code == cloudwatchlogs.ErrCodeDataAlreadyAcceptedException {
-					msg := aerr.Message()
-					prefix := "The expected sequenceToken is: "
-					if strings.Contains(msg, prefix) {
-						tokenStr := strings.TrimSpace(strings.TrimPrefix(msg, prefix))
-						sequenceToken = aws.String(tokenStr)
-						input.SequenceToken = sequenceToken
-						continue
-					}
+			errMsg := err.Error()
+			if strings.Contains(errMsg, "InvalidSequenceTokenException") || strings.Contains(errMsg, "DataAlreadyAcceptedException") {
+				prefix := "The expected sequenceToken is: "
+				if strings.Contains(errMsg, prefix) {
+					tokenStr := strings.TrimSpace(strings.TrimPrefix(errMsg, prefix))
+					sequenceToken = aws.String(tokenStr)
+					input.SequenceToken = sequenceToken
+					continue
 				}
 			}
 		}
-		return fmt.Errorf("failed to put log events after retries: %v", err)
+		return fmt.Errorf("failed to put log events after retries: %v", lastErr)
 	}
 
 loop:
@@ -173,7 +188,7 @@ loop:
 				}
 				break loop
 			}
-			events = append(events, &cloudwatchlogs.InputLogEvent{
+			events = append(events, cloudwatchlogstypes.InputLogEvent{
 				Message:   aws.String(line),
 				Timestamp: aws.Int64(time.Now().UnixNano() / int64(time.Millisecond)),
 			})
